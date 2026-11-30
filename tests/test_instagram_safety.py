@@ -1,3 +1,4 @@
+import json
 import sys
 import types
 import unittest
@@ -599,11 +600,14 @@ class CommentResultSafetyTests(unittest.TestCase):
         )
 
         web_api = lambda *_args, **_kwargs: calls.append("web_api") or []
-        with patch.object(scraper, "_web_api_media_comments", side_effect=web_api):
+        web_html = lambda *_args, **_kwargs: calls.append("web_html") or []
+        with patch.object(scraper, "_web_api_media_comments", side_effect=web_api), patch.object(
+            scraper, "_web_html_media_comments", side_effect=web_html
+        ):
             with self.assertRaises(scraper.InstagramCommentFetchError):
                 scraper.get_comments_from_post(client, self.media(comment_count=3))
 
-        self.assertEqual(calls, ["web_api"])
+        self.assertEqual(calls, ["web_api", "web_html"])
 
     def test_web_session_uses_browser_comment_fallback_after_web_api_decode_failure(self):
         calls = []
@@ -638,7 +642,10 @@ class CommentResultSafetyTests(unittest.TestCase):
             media_comments=lambda *_args, **_kwargs: calls.append("private") or [],
         )
 
-        with patch.object(scraper, "_web_api_media_comments", side_effect=web_api):
+        web_html = lambda *_args, **_kwargs: calls.append("web_html") or []
+        with patch.object(scraper, "_web_api_media_comments", side_effect=web_api), patch.object(
+            scraper, "_web_html_media_comments", side_effect=web_html
+        ):
             result = scraper.get_comments_from_post(
                 client,
                 self.media(comment_count=1),
@@ -646,9 +653,118 @@ class CommentResultSafetyTests(unittest.TestCase):
                 liker_browser=browser,
             )
 
-        self.assertEqual(calls, ["web_api"])
+        self.assertEqual(calls, ["web_api", "web_html"])
         self.assertEqual(result[0]["comment_text"], "berhasil dari browser")
         self.assertEqual(client._last_comment_lookup["source"], "browser_web")
+
+    def test_web_session_reads_ssr_comments_when_web_api_is_not_json(self):
+        calls = []
+
+        def web_api(*_args, **_kwargs):
+            calls.append("web_api")
+            raise RuntimeError("web_api comments bukan JSON (HTTP 200, text/html, 1000 byte)")
+
+        def web_html(*_args, **_kwargs):
+            calls.append("web_html")
+            return [
+                {
+                    "pk": "c1",
+                    "user": {"username": "bob", "pk": "u1"},
+                    "text": "dari html",
+                    "created_at": 1_700_000_000,
+                }
+            ]
+
+        client = SimpleNamespace(_instagram_web_session=True)
+        with patch.object(scraper, "_web_api_media_comments", side_effect=web_api), patch.object(
+            scraper, "_web_html_media_comments", side_effect=web_html
+        ):
+            result = scraper.get_comments_from_post(
+                client, self.media(comment_count=1), fetch_likers=False
+            )
+
+        self.assertEqual(calls, ["web_api", "web_html"])
+        self.assertEqual(result[0]["comment_text"], "dari html")
+        self.assertEqual(client._last_comment_lookup["source"], "web_html")
+
+    def test_comment_nodes_from_html_ignores_caption(self):
+        payload = {
+            "require": [
+                [
+                    "RelayPrefetchedStreamCache",
+                    "next",
+                    [],
+                    [
+                        "adp_PolarisPostCommentsContainerQuery",
+                        {
+                            "__bbox": {
+                                "result": {
+                                    "data": {
+                                        "xdt_api__v1__media__shortcode__web_info": {
+                                            "items": [
+                                                {
+                                                    "caption": {
+                                                        "pk": "cap",
+                                                        "text": "caption post",
+                                                        "user": {"username": "owner"},
+                                                    }
+                                                }
+                                            ]
+                                        },
+                                        "xdt_api__v1__media__media_id__comments__connection": {
+                                            "edges": [
+                                                {
+                                                    "node": {
+                                                        "pk": "c1",
+                                                        "text": "komentar satu",
+                                                        "created_at": 1_700_000_000,
+                                                        "user": {"username": "alice", "pk": "u1"},
+                                                    }
+                                                }
+                                            ],
+                                            "page_info": {"has_next_page": False},
+                                        },
+                                    }
+                                }
+                            }
+                        },
+                    ],
+                ]
+            ]
+        }
+        html = (
+            '<html><script type="application/json" data-sjs>'
+            + json.dumps(payload)
+            + '</script><script type="application/json">{"other": 1}</script></html>'
+        )
+
+        comments, reached_end = scraper._comment_nodes_from_html(html)
+
+        self.assertEqual([c["text"] for c in comments], ["komentar satu"])
+        self.assertTrue(reached_end)
+
+    def test_web_api_comments_reports_html_and_redirects_clearly(self):
+        def make_client(response):
+            cookies = {"sessionid": "1%3Aabc", "csrftoken": "t"}
+            public = SimpleNamespace(cookies=cookies, get=lambda *_a, **_k: response)
+            return SimpleNamespace(public=public, request_timeout=20)
+
+        html_response = SimpleNamespace(
+            status_code=200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            content=b"<html></html>",
+            raise_for_status=lambda: None,
+            json=lambda: json.loads("<html></html>"),
+        )
+        with self.assertRaisesRegex(RuntimeError, "bukan JSON .*text/html"):
+            scraper._web_api_media_comments(make_client(html_response), "123")
+
+        login_redirect = SimpleNamespace(
+            status_code=302,
+            headers={"location": "https://www.instagram.com/accounts/login/"},
+        )
+        with self.assertRaises(scraper.InstagramAuthenticationError):
+            scraper._web_api_media_comments(make_client(login_redirect), "123")
 
     def test_comment_cap_is_exposed_as_partial_diagnostics(self):
         comments = [

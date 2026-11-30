@@ -890,7 +890,12 @@ def _media_id(media) -> str:
     return str(value) if value is not None else ""
 
 
-def _web_api_media_comments(cl: Client, media_id: str, amount: int = COMMENTS_PER_POST_LIMIT) -> list[dict]:
+def _web_api_media_comments(
+    cl: Client,
+    media_id: str,
+    amount: int = COMMENTS_PER_POST_LIMIT,
+    referer: str = "https://www.instagram.com/",
+) -> list[dict]:
     """Ambil komentar lewat endpoint REST yang dipakai Instagram Web.
 
     ``media_comments_gql`` instagrapi memakai query_hash lama yang kini ditolak
@@ -898,7 +903,7 @@ def _web_api_media_comments(cl: Client, media_id: str, amount: int = COMMENTS_PE
     cukup dengan cookie sesi + header web standar.
     """
     media_pk = str(media_id).split("_", 1)[0]
-    headers = _web_xhr_headers(cl, "https://www.instagram.com/")
+    headers = _web_xhr_headers(cl, referer)
 
     comments: list[dict] = []
     seen: set[str] = set()
@@ -908,6 +913,7 @@ def _web_api_media_comments(cl: Client, media_id: str, amount: int = COMMENTS_PE
         params = {"can_support_threading": "true", "permalink_enabled": "false"}
         if min_id:
             params["min_id"] = min_id
+        had_session = bool(cl.public.cookies.get("sessionid"))
         response = cl.public.get(
             f"https://www.instagram.com/api/v1/media/{media_pk}/comments/",
             params=params,
@@ -915,8 +921,31 @@ def _web_api_media_comments(cl: Client, media_id: str, amount: int = COMMENTS_PE
             timeout=timeout,
             allow_redirects=False,
         )
+        if had_session and not cl.public.cookies.get("sessionid"):
+            raise _session_ended_error()
+        if 300 <= response.status_code < 400:
+            location = str(response.headers.get("location") or "")
+            if "/accounts/login" in location or "/challenge" in location:
+                raise InstagramAuthenticationError(
+                    "Instagram mengalihkan endpoint komentar ke halaman login/verifikasi. "
+                    "Selesaikan di browser, salin sessionid terbaru, lalu login ulang di aplikasi."
+                )
+            # requests tidak menganggap 3xx sebagai error, sehingga tanpa cek
+            # ini body kosong berujung JSONDecodeError yang tidak informatif.
+            raise RuntimeError(f"web_api comments dialihkan (HTTP {response.status_code})")
         response.raise_for_status()
-        payload = response.json() or {}
+        try:
+            payload = response.json() or {}
+        except ValueError:
+            # Body HTML sengaja tidak disertakan: isinya memuat kata seperti
+            # "challenge"/"spam" di JS yang bisa salah diklasifikasi.
+            content_type = str(response.headers.get("content-type") or "-").split(";", 1)[0]
+            raise RuntimeError(
+                f"web_api comments bukan JSON (HTTP {response.status_code}, {content_type}, "
+                f"{len(response.content or b'')} byte)"
+            ) from None
+        if not isinstance(payload, dict):
+            raise RuntimeError("web_api comments: respons tidak dikenali")
         if payload.get("status") == "fail":
             raise RuntimeError(str(payload.get("message") or "web_api comments status=fail"))
         for comment in payload.get("comments") or []:
@@ -929,6 +958,43 @@ def _web_api_media_comments(cl: Client, media_id: str, amount: int = COMMENTS_PE
         if not min_id or len(comments) >= amount:
             break
         time.sleep(1.0)
+    return comments[:amount]
+
+
+_JSON_SCRIPT_PATTERN = re.compile(
+    r'<script[^>]*type="application/json"[^>]*>(.*?)</script>',
+    re.S | re.I,
+)
+
+
+def _comment_nodes_from_html(html: str) -> tuple[list[dict], bool]:
+    """Ambil komentar yang dirender server di halaman post.
+
+    Batch komentar pertama disisipkan Instagram Web sebagai JSON di
+    ``<script type="application/json">`` (RelayPrefetchedStreamCache), jadi
+    post dengan sedikit komentar tidak pernah memicu XHR GraphQL komentar.
+    """
+    comments: list[dict] = []
+    reached_end = False
+    for raw in _JSON_SCRIPT_PATTERN.findall(html or ""):
+        if "comment" not in raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            continue
+        nodes, end = _comment_nodes_from_payload(payload, require_comment_path=True)
+        comments.extend(nodes)
+        reached_end = reached_end or end
+    unique, _ = _comment_nodes_from_payload(comments)
+    return unique, reached_end
+
+
+def _web_html_media_comments(cl: Client, post_url: str, amount: int = COMMENTS_PER_POST_LIMIT) -> list[dict]:
+    """Fallback tanpa browser: baca komentar SSR dari halaman post via sesi web."""
+    _web_pace(cl)
+    response = _web_get_page(cl, post_url)
+    comments, _ = _comment_nodes_from_html(response.text or "")
     return comments[:amount]
 
 
@@ -1925,7 +1991,7 @@ def _merge_liker_results(
     )
 
 
-def _comment_nodes_from_payload(payload: Any) -> tuple[list[dict], bool]:
+def _comment_nodes_from_payload(payload: Any, require_comment_path: bool = False) -> tuple[list[dict], bool]:
     """Temukan node komentar pada berbagai envelope GraphQL Instagram Web.
 
     Nama connection dan friendly-name berubah cukup sering. Ekstraksi berbasis
@@ -1965,7 +2031,17 @@ def _comment_nodes_from_payload(payload: Any) -> tuple[list[dict], bool]:
                     "like_count",
                 )
             )
-            if isinstance(text_value, str) and isinstance(user_value, dict) and has_comment_identity:
+            # Payload halaman penuh juga memuat caption (text + user); batasi ke
+            # subtree bernama "comment" agar caption tidak terhitung komentar.
+            in_comment_path = not require_comment_path or (
+                "comment" in path_hint and not path_hint.endswith(".caption")
+            )
+            if (
+                isinstance(text_value, str)
+                and isinstance(user_value, dict)
+                and has_comment_identity
+                and in_comment_path
+            ):
                 comments.append(current)
 
             stack.extend(
@@ -2200,6 +2276,13 @@ class _InstagramLikerBrowser:
             comments: list[dict] = []
             reached_end = False
             errors: list[str] = []
+            # Batch pertama komentar dirender server di HTML, bukan via XHR.
+            try:
+                html_nodes, html_reached_end = _comment_nodes_from_html(self.page.content())
+                comments.extend(html_nodes)
+                reached_end = reached_end or html_reached_end
+            except Exception as exc:
+                errors.append(f"HTML halaman post tidak dapat dibaca: {type(exc).__name__}")
             for response in captured_responses:
                 status_code = getattr(response, "status", None)
                 if status_code == 429:
@@ -2694,8 +2777,19 @@ def get_comments_from_post(
     # komentar), sehingga fallback dicoba tanpa menghapus diagnostik error.
     comment_methods = []
     if getattr(cl, "_instagram_web_session", False):
+        post_page_url = f"https://www.instagram.com/p/{post_code}/"
         comment_methods.append(
-            ("web_api", lambda mid, amount: _web_api_media_comments(cl, mid, amount=amount))
+            (
+                "web_api",
+                lambda mid, amount: _web_api_media_comments(
+                    cl, mid, amount=amount, referer=post_page_url
+                ),
+            )
+        )
+        # Bila REST ditolak/kosong, halaman post tetap menyisipkan batch
+        # komentar pertama sebagai JSON SSR pada sesi Chrome yang sama.
+        comment_methods.append(
+            ("web_html", lambda _mid, amount: _web_html_media_comments(cl, post_page_url, amount=amount))
         )
     # media_comments_gql instagrapi memakai User-Agent aplikasi iPhone dan
     # query_hash lama; dengan cookie browser kombinasi ini memicu
