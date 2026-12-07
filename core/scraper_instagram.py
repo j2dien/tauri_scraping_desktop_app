@@ -411,6 +411,7 @@ def _ensure_web_tokens(cl: Client) -> dict:
         or find(r'"dtsg":\{"token":"([^"]+)"'),
     }
     setattr(cl, "_instagram_web_tokens", tokens)
+    setattr(cl, "_instagram_web_home_html", html)
     setattr(cl, "_instagram_web_last_request", time.monotonic())
     return tokens
 
@@ -590,8 +591,20 @@ def _validate_viewer_identity(
     """Cocokkan identitas sesi tanpa menyimpan data privat lain dari akun."""
     normalized_id = str(viewer_id or "").strip()
     normalized_username = str(viewer_username or "").strip().lower()
-    if not normalized_id or normalized_id != owner_id or not normalized_username:
+    if not normalized_id:
+        _note_session_check(cl, "viewer tanpa ID")
         return False
+    if normalized_id != owner_id:
+        _note_session_check(cl, f"ID viewer {normalized_id} berbeda dengan prefix sessionid {owner_id}")
+        return False
+    if not normalized_username:
+        # Beberapa query (mis. Reels) hanya mengirim ``xdt_viewer.user.id``.
+        # ID yang cocok dengan prefix sessionid sudah membuktikan sesi login;
+        # username diambil dari profil akun itu sendiri.
+        normalized_username = _lookup_username_by_id(cl, normalized_id)
+        if not normalized_username:
+            _note_session_check(cl, "viewer login terdeteksi, tetapi username akun tidak dapat dibaca")
+            return False
 
     expected = expected_username.replace("@", "").strip().lower()
     if expected and normalized_username != expected:
@@ -606,6 +619,80 @@ def _validate_viewer_identity(
         {"id": normalized_id, "username": normalized_username},
     )
     return True
+
+
+def _lookup_username_by_id(cl: Client, user_id: str) -> str:
+    """Ambil username akun pemilik sesi; utamakan HTML beranda yang sudah dimuat."""
+    # Beranda yang sudah diambil untuk token biasanya memuat objek viewer
+    # (``"id":"<pk>", ... "username":"..."``). Ini tidak menambah request.
+    html = getattr(cl, "_instagram_web_home_html", "") or ""
+    if isinstance(html, str) and html:
+        quoted_id = re.escape(f'"{user_id}"')
+        patterns = (
+            rf'"(?:id|pk|viewerId|user_id)":{quoted_id}[^{{}}]{{0,400}}?"username":"([A-Za-z0-9._]{{1,30}})"',
+            rf'"username":"([A-Za-z0-9._]{{1,30}})"[^{{}}]{{0,400}}?"(?:id|pk|viewerId|user_id)":{quoted_id}',
+        )
+        for pattern in patterns:
+            match = re.search(pattern, html)
+            if match:
+                return match.group(1).lower()
+
+    request = getattr(getattr(cl, "public", None), "get", None)
+    if not callable(request):
+        return ""
+    try:
+        _web_pace(cl)
+        response = request(
+            f"https://www.instagram.com/api/v1/users/{user_id}/info/",
+            headers=_web_xhr_headers(cl, "https://www.instagram.com/"),
+            timeout=WEB_HTTP_TIMEOUT_SECONDS,
+            allow_redirects=False,
+        )
+    except Exception as exc:
+        _raise_if_terminal_instagram_error(exc, "membaca username pemilik Cookie Session ID")
+        _note_session_check(cl, f"info akun error ({type(exc).__name__})")
+        return ""
+
+    status_code = _optional_count(getattr(response, "status_code", None))
+    if status_code == 429:
+        raise InstagramRateLimitError(_session_rate_limit_message("membaca username akun (users/info)"))
+    try:
+        payload = response.json()
+    except (TypeError, ValueError):
+        _note_session_check(cl, f"info akun bukan JSON (HTTP {status_code})")
+        return ""
+    user = payload.get("user") if isinstance(payload, dict) else None
+    username = str((user or {}).get("username") or "").strip().lower() if isinstance(user, dict) else ""
+    if not username:
+        _note_session_check(cl, f"info akun tanpa username (HTTP {status_code})")
+    return username
+
+
+def _session_rate_limit_message(step: str) -> str:
+    return (
+        f"Instagram membatasi validasi Cookie Session ID (HTTP 429) saat {step}. "
+        "Ini pembatasan sementara dari Instagram akibat terlalu banyak request dalam waktu singkat, "
+        "bukan sessionid yang salah. Jangan coba login berulang-ulang: tunggu minimal 1–2 jam "
+        "(atau ganti jaringan, mis. hotspot seluler), lalu coba sekali lagi."
+    )
+
+
+def _note_session_check(cl: Client, note: str) -> None:
+    """Catat alasan validasi sesi (tanpa data privat) untuk pesan error."""
+    notes = getattr(cl, "_instagram_session_check_notes", None)
+    if isinstance(notes, list):
+        notes.append(note)
+
+
+def _normalize_sessionid(sessionid: str) -> str:
+    """Samakan format sessionid dengan nilai cookie yang dikirim browser."""
+    clean = (sessionid or "").strip().strip('"').strip("'").strip()
+    if clean.lower().startswith("sessionid="):
+        clean = clean.split("=", 1)[1]
+    clean = clean.split(";", 1)[0].strip()
+    # Nilai yang disalin dari ekstensi/console kadang sudah di-decode
+    # (``123:abc:..``); browser mengirimnya sebagai ``123%3Aabc%3A..``.
+    return clean.replace(":", "%3A")
 
 
 def _validate_web_session_via_account_form(
@@ -623,6 +710,17 @@ def _validate_web_session_via_account_form(
     if not callable(request):
         return None
 
+    # Browser selalu membuka beranda lebih dulu sehingga memiliki cookie
+    # ``csrftoken``. Tanpa itu endpoint akun dapat menolak dengan 401/403
+    # walaupun sessionid sebenarnya aktif.
+    try:
+        _ensure_web_tokens(cl)
+    except (InstagramAuthenticationError, LoginRequiredError):
+        raise
+    except Exception as exc:
+        _raise_if_terminal_instagram_error(exc, "membuka beranda Instagram Web")
+        _note_session_check(cl, f"beranda gagal dimuat ({type(exc).__name__})")
+
     try:
         response = request(
             "https://www.instagram.com/api/v1/accounts/edit/web_form_data/",
@@ -632,24 +730,31 @@ def _validate_web_session_via_account_form(
         )
     except Exception as exc:
         _raise_if_terminal_instagram_error(exc, "memvalidasi Cookie Session ID melalui halaman akun")
+        _note_session_check(cl, f"halaman akun error ({type(exc).__name__})")
         return None
 
     status_code = _optional_count(getattr(response, "status_code", None))
     if status_code == 429:
-        raise InstagramRateLimitError(
-            "Instagram membatasi validasi Cookie Session ID (HTTP 429). Hentikan percobaan dan tunggu."
-        )
-    if status_code in {401, 403}:
-        return False
-    if status_code is not None and status_code >= 400:
+        raise InstagramRateLimitError(_session_rate_limit_message("membuka halaman akun (web_form_data)"))
+    if status_code is not None and 300 <= status_code < 400:
+        _note_session_check(cl, f"halaman akun dialihkan (HTTP {status_code})")
         return None
 
     try:
         payload = response.json()
     except (TypeError, ValueError):
+        _note_session_check(cl, f"halaman akun bukan JSON (HTTP {status_code})")
         return None
     if not isinstance(payload, dict):
+        _note_session_check(cl, f"halaman akun tidak dikenali (HTTP {status_code})")
         return None
+    if status_code is not None and status_code >= 400:
+        # 401/403 tanpa penanda login_required belum membuktikan sesi mati
+        # (mis. penolakan CSRF/header). Biarkan fallback GraphQL memutuskan.
+        message = str(payload.get("message") or payload.get("error_type") or "").strip()
+        if not message or _classify_instagram_exception(RuntimeError(message)) != "unauthenticated":
+            _note_session_check(cl, f"halaman akun HTTP {status_code} ({message[:80] or 'tanpa pesan'})")
+            return None
 
     message = str(payload.get("message") or payload.get("error_type") or "").strip()
     message_category = _classify_instagram_exception(RuntimeError(message)) if message else "error"
@@ -665,10 +770,13 @@ def _validate_web_session_via_account_form(
             raise InstagramAuthenticationError(
                 "Cookie diterima, tetapi Instagram meminta challenge/checkpoint pada sesi browser tersebut."
             )
+        _note_session_check(cl, f"halaman akun menolak sesi ({message[:80]})")
         return False
 
     form_data = payload.get("form_data")
     if not isinstance(form_data, dict) or not form_data.get("username"):
+        keys = ",".join(sorted(str(key) for key in payload)[:8]) or "kosong"
+        _note_session_check(cl, f"halaman akun tanpa form_data (key: {keys})")
         return None
 
     # Sebagian varian respons tidak mengirim ID. Karena endpoint privat ini
@@ -691,6 +799,10 @@ def _validate_web_session(cl: Client, expected_username: str = "") -> bool:
         return False
 
     _sync_web_cookies(cl)
+    try:
+        setattr(cl, "_instagram_session_check_notes", [])
+    except Exception:
+        pass
     account_form_result = _validate_web_session_via_account_form(
         cl,
         owner_id,
@@ -720,6 +832,7 @@ def _validate_web_session(cl: Client, expected_username: str = "") -> bool:
     viewer = data.get("xdt_viewer") if isinstance(data, dict) else None
     viewer_user = viewer.get("user") if isinstance(viewer, dict) else None
     if not isinstance(viewer_user, dict) or not viewer_user:
+        _note_session_check(cl, "GraphQL melihat pengunjung anonim (viewer kosong)")
         return False
 
     return _validate_viewer_identity(
@@ -1368,7 +1481,7 @@ def login_by_sessionid(
     Login ke Instagram langsung menggunakan cookie sessionid dari browser.
     Cookie tetap dapat kedaluwarsa, dibatasi, atau memerlukan checkpoint.
     """
-    clean_sid = sessionid.strip().strip('"').strip("'")
+    clean_sid = _normalize_sessionid(sessionid)
     if not clean_sid:
         raise LoginRequiredError("Session ID tidak boleh kosong.")
 
@@ -1391,9 +1504,12 @@ def login_by_sessionid(
         _configure_web_session(cl, clean_sid)
         expected_username = "" if clean_user in generic_usernames else clean_user
         if not _validate_web_session(cl, expected_username=expected_username):
+            notes = getattr(cl, "_instagram_session_check_notes", None) or []
+            detail = f" Detail: {'; '.join(notes)}." if notes else ""
             raise LoginRequiredError(
                 "Cookie Session ID tidak lagi terautentikasi. Feed/Reels publik masih dapat terlihat tanpa login, "
-                "tetapi status 'Sudah Like Post?' memerlukan sessionid aktif. Salin sessionid terbaru dari browser."
+                "tetapi status 'Sudah Like Post?' memerlukan sessionid aktif. Salin sessionid terbaru dari browser "
+                f"(nilai lengkap kolom Value cookie 'sessionid' di DevTools > Application > Cookies).{detail}"
             )
         viewer_identity = getattr(cl, "_instagram_viewer_identity", {}) or {}
         viewer_username = str(viewer_identity.get("username") or "").strip().lower()

@@ -387,6 +387,48 @@ class SessionIdentityTests(unittest.TestCase):
 
         self.assertFalse(scraper._validate_web_session(client, expected_username="alice"))
 
+    def test_account_form_403_without_login_marker_falls_back_to_graphql(self):
+        client = self.make_web_form_client({"message": "", "status": "fail"}, status_code=403)
+        client.public_doc_id_graphql_request = lambda *args, **kwargs: {
+            "xdt_viewer": {"user": {"pk": "12345", "username": "alice"}}
+        }
+
+        self.assertTrue(scraper._validate_web_session(client, expected_username="alice"))
+
+    def test_graphql_viewer_with_only_id_resolves_username_from_account_info(self):
+        client = self.make_web_form_client({"status": "ok"})
+        client.public_doc_id_graphql_request = lambda *args, **kwargs: {
+            "xdt_viewer": {"user": {"id": "12345"}}
+        }
+
+        class InfoResponse:
+            status_code = 200
+
+            def json(self):
+                return {"user": {"username": "alice"}}
+
+        form_get = client.public.get
+        client.public.get = lambda url, *a, **kw: (
+            InfoResponse() if "/users/12345/info/" in url else form_get(url, *a, **kw)
+        )
+
+        self.assertTrue(scraper._validate_web_session(client, expected_username="alice"))
+        self.assertEqual(client._instagram_viewer_identity, {"id": "12345", "username": "alice"})
+
+    def test_username_is_read_from_home_html_without_extra_request(self):
+        client = SimpleNamespace(
+            _instagram_web_home_html='{"viewer":{"id":"12345","full_name":"A","username":"Alice_1"}}',
+            public=SimpleNamespace(get=lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("users/info tidak boleh dipanggil")
+            )),
+        )
+
+        self.assertEqual(scraper._lookup_username_by_id(client, "12345"), "alice_1")
+
+    def test_sessionid_is_normalized_to_browser_cookie_format(self):
+        self.assertEqual(scraper._normalize_sessionid(' "123:abc:9" '), "123%3Aabc%3A9")
+        self.assertEqual(scraper._normalize_sessionid("sessionid=123%3Aabc; path=/"), "123%3Aabc")
+
 
 class ZeroPostLikeShortcutTests(unittest.TestCase):
     class RecordingClient:
